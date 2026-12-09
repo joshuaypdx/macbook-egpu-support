@@ -1,0 +1,3 @@
+# Only the isolated eGPU boot asks Mutter to prefer the Navi 21 DRM card.
+SUBSYSTEM=="drm", IMPORT{cmdline}="mbp132_egpu"
+SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", ENV{DEVNAME}=="/dev/dri/card[0-9]", SUBSYSTEMS=="pci", ATTRS{vendor}=="0x1002", ATTRS{device}=="0x73bf", ENV{mbp132_egpu}=="alpha1", TAG+="mutter-device-preferred-primary"

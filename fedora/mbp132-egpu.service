@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare the MacBookPro13,2 Radeon eGPU before the display manager
+ConditionKernelCommandLine=mbp132_egpu=alpha1
+Before=display-manager.service graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mbp132-egpu --boot-repair
+TimeoutStartSec=65
+
+[Install]
+WantedBy=graphical.target

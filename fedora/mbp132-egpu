@@ -1,0 +1,783 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Fedora 45 cold-boot trial for the MacBookPro13,2 Radeon eGPU."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+KERNEL = "7.3.8-300.fc45.x86_64"
+MODEL = "MacBookPro13,2"
+FLAG = "mbp132_egpu=alpha1"
+RECOVERY_FLAG = "mbp132_egpu=intel"
+ENTRY = "mbp132-egpu-alpha1"
+RECOVERY_ENTRY = "mbp132-egpu-intel-recovery"
+RECOVERY_MENU = "mbp132-advanced-recovery"
+BOOT = Path("/boot")
+GRUB = BOOT / "grub2"
+GRUB_ENV = GRUB / "grubenv"
+CUSTOM = GRUB / "custom.cfg"
+MENU = GRUB / f"{ENTRY}.cfg"
+INCLUDE = (
+    f"# BEGIN {ENTRY}\n"
+    f'if [ -f "$prefix/{ENTRY}.cfg" ]; then\n'
+    f'  source "$prefix/{ENTRY}.cfg"\n'
+    "fi\n"
+    f"# END {ENTRY}\n"
+).encode()
+PERMANENT_MARK = f"# BEGIN {ENTRY} startup preference".encode()
+ESP = BOOT / "efi"
+EFI_REL = "/EFI/mbp132-egpu/apple_set_os.efi"
+EFI = ESP / EFI_REL.lstrip("/")
+LEGACY_EFI_SHA = "3ee1eb684e9fd5901dadeb5f693b374604b0ec0bce6047eeb0953dae6d7fd5d6"
+EFI_SHA = "61eaebe0e6bde527099864c728c0656b176dc776fa05b4591cb6c47f78ef10c8"
+ASSETS = Path("/usr/libexec/mbp132-egpu")
+MODULE = "mbp132_egpu_partial_v051"
+MODULE_PATH = Path("/usr/lib/modules") / KERNEL / "extra/mbp132-egpu" / f"{MODULE}.ko"
+STATE = Path("/var/lib/mbp132-egpu/alpha1.json")
+LOCK = Path("/run/lock/mbp132-egpu-alpha1.lock")
+T1_BOOT_LOCK = Path("/run/mbp132-fedora-installer.lock")
+PCI = Path("/sys/bus/pci/devices")
+PCI_ROOT = "0000:00:1c.4"
+BLOCK = Path("/sys/class/block")
+DRM = Path("/sys/class/drm")
+INTEL = PCI / "0000:00:02.0"
+SAFE_ID = re.compile(r"[A-Za-z0-9._-]+")
+SAFE_PATH = re.compile(r"/[A-Za-z0-9._+/-]+")
+SAFE_OPTION = re.compile(r"[-A-Za-z0-9_./:=,+@%]+")
+ARGS = (FLAG, "rd.driver.blacklist=amdgpu", "modprobe.blacklist=amdgpu")
+LOW, HIGH = 0xcc000000, 0xdfffffff
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(*args, timeout=15):
+    result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=timeout, check=False)
+    require(result.returncode == 0, f"{args[0]}: {result.stdout.strip()}")
+    return result.stdout.strip()
+
+
+def atomic_write(path, contents, mode=0o644):
+    fd, name = tempfile.mkstemp(prefix=".mbp132-egpu-", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(contents)
+            stream.flush()
+            if mode is not None:
+                os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def digest(contents):
+    return hashlib.sha256(contents).hexdigest()
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def cmdline():
+    return shlex.split(Path("/proc/cmdline").read_text())
+
+
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else None
+
+
+def save(state):
+    STATE.parent.mkdir(mode=0o700, exist_ok=True)
+    atomic_write(STATE, (json.dumps(state, indent=2) + "\n").encode(), 0o600)
+
+
+def env():
+    return dict(line.split("=", 1) for line in run("grub2-editenv", GRUB_ENV, "list").splitlines())
+
+
+def offline_clear():
+    require(not any(os.path.lexists(name) for name in ("/system-update", "/etc/system-update")),
+            "Finish Fedora's pending offline update from the normal Fedora entry first.")
+
+
+@contextmanager
+def boot_selection():
+    with T1_BOOT_LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("T1 Support is changing boot settings. Let it finish and try again.") from error
+        yield
+
+
+def mount_uuid(path, filesystem):
+    values = run("findmnt", "-nro", "FSTYPE,UUID,SOURCE", "--mountpoint", path).split()
+    require(len(values) == 3 and values[0] == filesystem and SAFE_ID.fullmatch(values[1]),
+            f"Expected a mounted {filesystem} filesystem at {path}.")
+    require(run("lsblk", "-ndo", "TYPE", values[2]) in {"part", "disk"},
+            f"{path} must be on a directly addressable disk or partition for the GRUB trial.")
+    return values[1]
+
+
+def check_storage():
+    devices = tuple(BLOCK.iterdir())
+    require(devices, "Block topology unavailable.")
+    for device in devices:
+        try:
+            physical_path = device.resolve(strict=True)
+        except FileNotFoundError as error:
+            raise RuntimeError("Block topology changed during inspection.") from error
+        require(PCI_ROOT not in physical_path.parts,
+                f"Storage {device.name} sits behind {PCI_ROOT}; PCIe repair skipped.")
+
+
+def check_host():
+    release = Path("/etc/os-release").read_text().splitlines()
+    require("ID=fedora" in release and "VERSION_ID=45" in release, "Fedora 45 required.")
+    require(os.uname().release == KERNEL, f"Boot kernel {KERNEL} first.")
+    require(Path("/sys/class/dmi/id/product_name").read_text().strip() == MODEL,
+            f"{MODEL} required.")
+
+
+def check_secure_boot():
+    # T1 Support RC3 recognizes mokutil's unsupported diagnostic even on error.
+    result = subprocess.run(["mokutil", "--sb-state"], text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=15, check=False,
+                            env={**os.environ, "LC_ALL": "C"})
+    lines = {line.strip().removesuffix(".") for line in result.stdout.splitlines()}
+    reported = {
+        state for state, messages in {
+            "unsupported": {"This system doesn't support Secure Boot",
+                            "This system does not support Secure Boot"},
+            "disabled": {"SecureBoot disabled", "Secure Boot disabled"},
+            "enabled": {"SecureBoot enabled", "Secure Boot enabled"},
+        }.items() if lines & messages
+    }
+    if reported == {"unsupported"} or (reported == {"disabled"} and result.returncode == 0):
+        return
+    if reported == {"enabled"}:
+        raise RuntimeError("Secure Boot is enabled. This build has an unsigned kernel module.")
+    output = result.stdout.strip() or "(no output)"
+    raise RuntimeError(f"Cannot establish Secure Boot state (mokutil exit {result.returncode}): {output}")
+
+
+def setup_checks():
+    check_host()
+    offline_clear()
+    require(Path("/sys/firmware/efi").is_dir(), "Boot Fedora in UEFI mode.")
+    check_secure_boot()
+    require(intel_ready(), "Start from the working Intel Fedora boot.")
+    check_storage()
+    boot_uuid, esp_uuid = mount_uuid(BOOT, "ext4"), mount_uuid(ESP, "vfat")
+    grub_text = (GRUB / "grub.cfg").read_text()
+    require(all(word in grub_text for word in ("blscfg", "saved_entry", "save_env next_entry",
+                                              "/custom.cfg")),
+            "The running Fedora GRUB setup must support BLS, one-time boot, and custom.cfg.")
+    require(GRUB_ENV.is_file() and not GRUB_ENV.is_symlink(),
+            "Expected the standard GRUB environment on /boot.")
+    return boot_uuid, esp_uuid
+
+
+def tuned_variables(variables, grub_text):
+    # Fedora's generated TuneD assignments can override the loaded grubenv.
+    tuned = {name: variables.get(name, "") for name in ("tuned_initrd", "tuned_params")}
+    for line in grub_text.splitlines():
+        match = re.fullmatch(r'set[ \t]+(tuned_initrd|tuned_params)[ \t]*=(.*)', line)
+        if match:
+            name, value = match.groups()
+            literal = re.fullmatch(r'[ \t]*"([^"\\$`]*)"[ \t]*', value)
+            require(literal, f"Cannot resolve nonliteral {name} from grub.cfg.")
+            tuned[name] = literal[1]
+    return tuned
+
+
+def expand_bls_tokens(tokens, values, field):
+    result = []
+    for token in tokens:
+        if token.startswith("$"):
+            require(token in values, f"Unsupported GRUB variable {token} in BLS {field}.")
+            result.extend(values[token].split())
+        else:
+            result.append(token)
+    return result
+
+
+def boot_entry(entry_id, variables, grub_text=""):
+    require(SAFE_ID.fullmatch(entry_id), "Cannot identify the saved Fedora BLS entry.")
+    path = BOOT / "loader/entries" / f"{entry_id}.conf"
+    fields = {}
+    for line in path.read_text().splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            fields.setdefault(parts[0], []).append(parts[1])
+    kernel = fields.get("linux", [])
+    require(kernel == [f"/vmlinuz-{KERNEL}"], "Saved Fedora entry is on a different kernel.")
+    options = fields.get("options", [])
+    require(len(options) == 1, "Expected a single Fedora BLS options line.")
+    option_tokens = options[0].split()
+    image_tokens = " ".join(fields.get("initrd", [])).split()
+    tuned = tuned_variables(variables, grub_text) if (
+        "$tuned_initrd" in image_tokens or "$tuned_params" in option_tokens
+    ) else {}
+    images = expand_bls_tokens(image_tokens, {"$tuned_initrd": tuned.get("tuned_initrd", "")}, "initrd")
+    require(images, "The saved Fedora entry has no initramfs.")
+    if early := variables.get("early_initrd", "").split():
+        require(all(SAFE_PATH.fullmatch("/" + name) and not name.startswith("/")
+                    for name in early), "Unsupported GRUB early_initrd path.")
+        base = Path(images[0]).parent
+        images = [*(str(base / name) for name in early), *images]
+    for name in [kernel[0], *images]:
+        require(SAFE_PATH.fullmatch(name) and ".." not in Path(name).parts,
+                f"Unsupported Fedora boot-file path: {name}")
+        file = BOOT / name.lstrip("/")
+        require(file.is_file() and file.stat().st_size > 0, f"Saved Fedora boot file is missing or empty: {file}")
+    if "$kernelopts" in option_tokens:
+        require(variables.get("kernelopts"), "Cannot resolve BLS kernelopts from GRUB.")
+    args = expand_bls_tokens(option_tokens, {
+        "$kernelopts": variables.get("kernelopts", ""),
+        "$tuned_params": tuned.get("tuned_params", ""),
+    }, "options")
+    require(args and all(SAFE_OPTION.fullmatch(arg) for arg in args),
+            "Unsupported Fedora boot arguments in the saved entry.")
+    running = cmdline()
+    for prefix in ("root=", "rootflags=", "mbp132_trial=", "firmware_class.path="):
+        require([a for a in args if a.startswith(prefix)] == [a for a in running if a.startswith(prefix)],
+                f"The saved entry and current boot disagree on {prefix}. Boot the saved Fedora entry first.")
+    for arg in args:
+        key, _, value = arg.partition("=")
+        require(key not in {"mbp132_egpu", "amdgpu.rebar", "amdgpu.runpm"}
+                and not (key in {"initcall_blacklist", "module_blacklist"} and "amdgpu" in value)
+                and not (key in {"rd.driver.blacklist", "modprobe.blacklist"}
+                         and "amdgpu" in value.split(",")),
+                "The source entry already contains an AMDGPU override.")
+    return kernel[0], images, args
+
+
+def render_menu(boot_uuid, esp_uuid, kernel, images, args, base, *, grouped=True):
+    recovery_args = [arg for arg in args
+                     if not arg.startswith(("rd.driver.blacklist=", "module_blacklist="))]
+    for option in ("rd.driver.blacklist", "module_blacklist"):
+        modules = [arg.partition("=")[2] for arg in args if arg.startswith(f"{option}=")]
+        recovery_args.append(f"{option}=" + ",".join([*filter(None, modules), "amdgpu"]))
+    recovery_args.append(RECOVERY_FLAG)
+    files = (f"/loader/entries/{base}.conf", kernel, *images)
+    title = ("Fedora with MacBook Pro T1 + eGPU Support" if "mbp132_trial=alpha6" in args
+             else "Fedora with eGPU Support")
+    if not grouped:
+        title = "Fedora with Radeon eGPU"
+    recovery_start = f"submenu 'Advanced Recovery Options' --id {RECOVERY_MENU} --unrestricted {{\n" if grouped else ""
+    recovery_end = (
+        "}\n"
+        f'if [ "${{default}}" = "{RECOVERY_ENTRY}" ]; then\n'
+        f'  set default="{RECOVERY_MENU}>{RECOVERY_ENTRY}"\n'
+        "fi\n"
+    ) if grouped else ""
+    return (
+        f"# Managed by {ENTRY}\n"
+        f"if search --no-floppy --fs-uuid --set=egpu_menu_disk {boot_uuid}; then\n"
+        f"if [ {boot_file_checks('egpu_menu_disk', files)} ]; then\n"
+        f"menuentry '{title}' --id {ENTRY} --unrestricted {{\n"
+        "  insmod part_gpt\n"
+        "  insmod fat\n"
+        "  insmod chain\n"
+        f"  if search --no-floppy --fs-uuid --set=egpu_esp {esp_uuid}; then\n"
+        f"    if chainloader (${{egpu_esp}}){EFI_REL}; then\n"
+        "      boot\n"
+        "    fi\n"
+        "  fi\n"
+        f"  if search --no-floppy --fs-uuid --set=root {boot_uuid}; then\n"
+        f"    if linux {kernel} {' '.join([*args, *ARGS])}; then\n"
+        f"      initrd {' '.join(images)}\n"
+        "    fi\n"
+        "  fi\n"
+        "}\n"
+        f"{recovery_start}"
+        f"menuentry 'Fedora recovery (Intel only)' --id {RECOVERY_ENTRY} --unrestricted {{\n"
+        f"  if search --no-floppy --fs-uuid --set=root {boot_uuid}; then\n"
+        f"    if linux {kernel} {' '.join(recovery_args)}; then\n"
+        f"      initrd {' '.join(images)}\n"
+        "    fi\n"
+        "  fi\n"
+        "}\n"
+        f"{recovery_end}"
+        "fi\nfi\n"
+    ).encode()
+
+
+def regular_content(path):
+    if not os.path.lexists(path):
+        return b""
+    require(not path.is_symlink() and path.is_file(), f"Unexpected file type at {path}.")
+    return path.read_bytes()
+
+
+def custom_mode():
+    return stat.S_IMODE(CUSTOM.stat().st_mode) if CUSTOM.exists() else 0o644
+
+
+def expected_efi_sha(state):
+    return EFI_SHA if state.get("native_menu") else LEGACY_EFI_SHA
+
+
+def boot_file_checks(disk, files):
+    return " -a ".join(f'-f "(${{{disk}}}){path}"' for path in files)
+
+
+def check_artifacts(state):
+    require(digest(regular_content(MENU)) in (state["menu_sha"], state.get("menu_target_sha"))
+            and digest(regular_content(EFI)) == expected_efi_sha(state)
+            and INCLUDE in regular_content(CUSTOM), "The staged eGPU boot files changed.")
+    require(env().get("saved_entry") not in (ENTRY, RECOVERY_ENTRY),
+            "Restore the normal Fedora default before continuing.")
+
+
+def check_one_time_selection(current):
+    require(not current.get("next_entry"), "A one-time GRUB boot is already pending.")
+    require(not current.get("prev_saved_entry"),
+            "GRUB has a previous default to restore. Start normal Fedora before scheduling a trial.")
+
+
+def check_repair_module():
+    path = run("modinfo", "-k", KERNEL, "-n", MODULE)
+    require(Path(path).resolve() == MODULE_PATH.resolve(),
+            f"Fedora's module index selected an unexpected PCI repair module: {path}")
+    vermagic = run("modinfo", "-k", KERNEL, "-F", "vermagic", MODULE).split()
+    require(vermagic and vermagic[0] == KERNEL,
+            "The packaged PCI repair module is for a different kernel.")
+
+
+def schedule_trial(state):
+    offline_clear()
+    check_artifacts(state)
+    current = env()
+    check_one_time_selection(current)
+    require(current.get("saved_entry") == state["base"],
+            "The Fedora default changed. Roll back and stage from the current default.")
+    run("grub2-reboot", ENTRY)
+    after = env()
+    require(after.get("next_entry") == ENTRY and after.get("saved_entry") == current["saved_entry"],
+            "Could not verify the one-time GRUB selection.")
+
+
+def permanent_selection(state):
+    base = state["base"]
+    require(SAFE_ID.fullmatch(base) and base not in (ENTRY, RECOVERY_ENTRY),
+            "The Fedora recovery entry is invalid.")
+    files = state.get("boot_files", ())
+    require(all(SAFE_PATH.fullmatch(path) and ".." not in Path(path).parts for path in files),
+            "The saved startup paths are invalid.")
+    # Previously staged Alpha 6 builds must remain removable.
+    check_files = ""
+    available = ""
+    if files:
+        uuid = state["boot_uuid"]
+        require(SAFE_ID.fullmatch(uuid), "The saved boot filesystem UUID is invalid.")
+        required_files = boot_file_checks(
+            "egpu_boot", (f"/grub2/{ENTRY}.cfg", f"/loader/entries/{base}.conf", *files)
+        )
+        check_files = (
+            "set egpu_files_ready=\n"
+            f"if search --no-floppy --fs-uuid --set=egpu_boot {uuid}; then\n"
+            f"  if [ {required_files} ]; then\n"
+            "    set egpu_files_ready=1\n"
+            "  fi\n"
+            "fi\n"
+        )
+        available = ' -a "${egpu_files_ready}" = 1'
+    timeout = "" if state.get("native_menu") else "  set timeout_style=menu\n  set timeout=5\n"
+    # Honor one-time boots and allow Fedora/T1 to change its saved entry.
+    return (
+        f"{PERMANENT_MARK.decode()}\n"
+        f"{check_files}"
+        f'if [ -z "${{boot_once}}" -a "${{default}}" = "{base}"'
+        f' -a "${{saved_entry}}" = "{base}"{available} ]; then\n'
+        f'  set default="{ENTRY}"\n'
+        f"{timeout}"
+        "fi\n"
+        f"# END {ENTRY} startup preference\n"
+    ).encode()
+
+
+def make_permanent(state):
+    require(state["phase"] in ("trial", "kept") and not state.get("guard")
+            and FLAG in cmdline() and state.get("success_boot") == boot_id(),
+            "Complete a successful eGPU test boot before making it permanent.")
+    require(state.get("native_menu"),
+            "Start normal Fedora, remove the earlier eGPU setup and run the test again.")
+    offline_clear()
+    check_artifacts(state)
+    current = env()
+    check_one_time_selection(current)
+    require(current.get("saved_entry") == state["base"],
+            "The Fedora startup entry changed. Remove the test setup and start it again.")
+    grub_text = (GRUB / "grub.cfg").read_text()
+    require('set default="${saved_entry}"' in grub_text,
+            "GRUB must use the saved Fedora entry to make eGPU startup the default.")
+    require(mount_uuid(BOOT, "ext4") == state["boot_uuid"]
+            and mount_uuid(ESP, "vfat") == state["esp_uuid"],
+            "Mount the Fedora boot filesystems used for the eGPU test first.")
+    kernel, images, entry_args = boot_entry(state["base"], current, grub_text)
+    require(digest(render_menu(state["boot_uuid"], state["esp_uuid"], kernel, images, entry_args, state["base"],
+                               grouped=state.get("grouped_menu", False)))
+            == state["menu_sha"], "Fedora boot options changed. Remove the test setup and run the test again.")
+    custom = regular_content(CUSTOM)
+    require(PERMANENT_MARK not in custom, "An eGPU startup preference already exists.")
+    desired = custom + b"\n" + permanent_selection(state)
+    fd, name = tempfile.mkstemp(prefix=".mbp132-egpu-check-", dir=CUSTOM.parent)
+    candidate = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(desired)
+        run("grub2-script-check", candidate)
+        require(regular_content(CUSTOM) == custom and env() == current,
+                "Fedora boot settings changed. Try again.")
+        atomic_write(CUSTOM, desired, custom_mode())
+    finally:
+        candidate.unlink(missing_ok=True)
+    print("Permanent eGPU startup is ready. Intel-only recovery is available in the startup menu.")
+
+
+def prepare():
+    require({FLAG, RECOVERY_FLAG}.isdisjoint(cmdline()), "Start from the normal Fedora entry.")
+    boot_uuid, esp_uuid = setup_checks()
+    current = env()
+    check_one_time_selection(current)
+    require(not os.path.lexists(MENU) and not os.path.lexists(EFI.parent),
+            "An eGPU boot path already exists. Inspect it before staging.")
+    custom = regular_content(CUSTOM)
+    require(all(entry.encode() not in custom for entry in (ENTRY, RECOVERY_ENTRY)),
+            "An eGPU or recovery entry already appears in custom.cfg.")
+    had_custom = CUSTOM.exists()
+    boot = boot_entry(current.get("saved_entry", ""), current, (GRUB / "grub.cfg").read_text())
+    menu = render_menu(boot_uuid, esp_uuid, *boot, current["saved_entry"])
+    efi = (ASSETS / "apple_set_os_quiet.efi").read_bytes()
+    require(digest(efi) == EFI_SHA, "The packaged Apple EFI helper failed its checksum.")
+    check_repair_module()
+    state = {"phase": "staging", "base": current["saved_entry"], "menu_sha": digest(menu),
+             "had_custom": had_custom, "boot_uuid": boot_uuid, "esp_uuid": esp_uuid,
+             "boot_files": [boot[0], *boot[1]], "native_menu": True, "grouped_menu": True}
+    save(state)
+    try:
+        EFI.parent.mkdir()
+        atomic_write(EFI, efi, mode=None)
+        atomic_write(MENU, menu)
+        run("grub2-script-check", MENU)
+        require(regular_content(CUSTOM) == custom, "custom.cfg changed during staging.")
+        atomic_write(CUSTOM, custom + b"\n" + INCLUDE, custom_mode())
+        run("grub2-script-check", CUSTOM)
+        state["phase"] = "trial"
+        save(state)
+        schedule_trial(state)
+    except (Exception, KeyboardInterrupt):
+        rollback(state)
+        raise
+    print("The one-time eGPU test is ready. Shut down fully, attach the enclosure, then power on.")
+    print("Intel-only recovery and your normal Fedora entry are available in the startup menu.")
+
+
+def refresh_menu(state, *, grouped=True):
+    require(state and state.get("native_menu") and state["phase"] in ("trial", "kept"),
+            "Start from an existing Alpha 6.2 or later setup.")
+    require({FLAG, RECOVERY_FLAG}.isdisjoint(cmdline()), "Start from the saved Fedora or T1 entry.")
+    offline_clear()
+    check_artifacts(state)
+    current = env()
+    check_one_time_selection(current)
+    require(current.get("saved_entry") == state["base"], "The saved Fedora entry changed.")
+    require(mount_uuid(BOOT, "ext4") == state["boot_uuid"]
+            and mount_uuid(ESP, "vfat") == state["esp_uuid"],
+            "Mount the Fedora boot filesystems used for the existing setup.")
+    boot = boot_entry(state["base"], current, (GRUB / "grub.cfg").read_text())
+    before = render_menu(state["boot_uuid"], state["esp_uuid"], *boot, state["base"],
+                         grouped=not grouped)
+    after = render_menu(state["boot_uuid"], state["esp_uuid"], *boot, state["base"],
+                        grouped=grouped)
+    existing = regular_content(MENU)
+    require(existing in (before, after), "The saved Fedora boot options changed. Keep the working menu setup.")
+    if existing != after:
+        with tempfile.TemporaryDirectory(prefix="mbp132-menu-") as directory:
+            proposed = Path(directory) / MENU.name
+            proposed.write_bytes(after)
+            run("grub2-script-check", proposed)
+        require(env() == current and regular_content(MENU) == existing,
+                "Fedora boot settings changed. Try again.")
+        state["menu_target_sha"] = digest(after)
+        save(state)
+        atomic_write(MENU, after)
+    state["menu_sha"] = digest(after)
+    state.pop("menu_target_sha", None)
+    state["grouped_menu"] = grouped
+    save(state)
+    print("Startup menu updated. Your saved boot selection is ready.")
+
+
+def rollback(state):
+    require(mount_uuid(BOOT, "ext4") == state["boot_uuid"]
+            and mount_uuid(ESP, "vfat") == state["esp_uuid"],
+            "Mount the Fedora /boot and EFI filesystems used for staging before rollback.")
+    current = env()
+    require(current.get("saved_entry") not in (ENTRY, RECOVERY_ENTRY),
+            "Restore the normal Fedora default before rollback.")
+    custom = regular_content(CUSTOM)
+    menu = regular_content(MENU)
+    efi = regular_content(EFI)
+    require(not os.path.lexists(EFI.parent) or (EFI.parent.is_dir() and not EFI.parent.is_symlink()),
+            "The eGPU EFI directory changed; review it before rollback.")
+    require((not menu or digest(menu) in (state["menu_sha"], state.get("menu_target_sha"))) and (not efi or digest(efi) == expected_efi_sha(state)),
+            "The eGPU boot files have local changes. Review them before rollback.")
+    permanent = permanent_selection(state)
+    require(PERMANENT_MARK not in custom or permanent in custom,
+            "The eGPU startup preference has local changes. Review it before removal.")
+    if current.get("next_entry") in (ENTRY, RECOVERY_ENTRY, f"{RECOVERY_MENU}>{RECOVERY_ENTRY}"):
+        run("grub2-editenv", GRUB_ENV, "unset", "next_entry")
+    if INCLUDE in custom or permanent in custom:
+        for block in (permanent, INCLUDE):
+            owned = b"\n" + block
+            custom = custom.replace(owned if owned in custom else block, b"", 1)
+        if custom or state["had_custom"]:
+            atomic_write(CUSTOM, custom, custom_mode())
+        else:
+            CUSTOM.unlink()
+    MENU.unlink(missing_ok=True)
+    EFI.unlink(missing_ok=True)
+    if EFI.parent.is_dir() and not any(EFI.parent.iterdir()):
+        EFI.parent.rmdir()
+    STATE.unlink()
+    print("eGPU startup settings removed. Shut down before disconnecting a running enclosure.")
+
+
+def driver(device):
+    link = device / "driver"
+    return link.resolve().name if link.is_symlink() else None
+
+
+def intel_ready():
+    return (INTEL.is_dir() and (INTEL / "vendor").read_text().strip() == "0x8086"
+            and (INTEL / "device").read_text().strip() == "0x1927" and driver(INTEL) == "i915")
+
+
+def radeon_devices():
+    devices = []
+    for path in PCI.glob("*"):
+        try:
+            if ((path / "vendor").read_text().strip() == "0x1002"
+                    and (path / "device").read_text().strip() == "0x73bf"
+                    and int((path / "class").read_text().strip(), 16) >> 16 == 3):
+                devices.append(path)
+        except FileNotFoundError:
+            continue
+    return devices
+
+
+def check_gpu_path(gpu):
+    path = gpu.resolve(strict=True)
+    addresses = tuple(p for p in path.parts if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", p))
+    require(len(addresses) == 8 and addresses[0] == PCI_ROOT
+            and tuple(p[-4:] for p in addresses[1:]) ==
+            ("00.0", "01.0", "00.0", "01.0", "00.0", "00.0", "00.0"),
+            f"Unexpected Radeon PCIe path: {path}.")
+
+
+def resources(gpu):
+    return [tuple(int(x, 16) for x in line.split())
+            for line in (gpu / "resource").read_text().splitlines()]
+
+
+def bars_ready(bars):
+    return all(start > 0 and end - start + 1 >= size and flags & 0x200
+               and not flags & 0x30000000
+               for (start, end, flags), size in zip(
+                   (bars[0], bars[2], bars[5]), (0x10000000, 0x200000, 0x100000)))
+
+
+def check_repair_layout(bars):
+    require(bars[0][0] == 0 and bars[0][1] in (0, 0xfffffff),
+            "BAR0 differs from the validated unassigned layout.")
+    require(bars[2][:2] in ((0xb0000000, 0xb01fffff), (0, 0), (0, 0x1fffff)),
+            "BAR2 differs from the validated cold-boot layout.")
+    require(bars[5][0] > 0 and bars[5][1] - bars[5][0] + 1 == 0x100000
+            and bars[5][2] & 0x200 and not bars[5][2] & 0x30000000,
+            "BAR5 (GPU register MMIO) is not assigned as expected.")
+    root_found = False
+    for line in Path("/proc/iomem").read_text().splitlines():
+        match = re.fullmatch(r"\s*([0-9a-f]+)-([0-9a-f]+)\s*:\s*(.+)", line, re.I)
+        if not match:
+            continue
+        start, end = [int(x, 16) for x in match.groups()[:2]]
+        if end < LOW or start > HIGH:
+            continue
+        if match[3] == "PCI Bus 0000:00" and start <= LOW and end >= HIGH:
+            root_found = True
+        else:
+            raise RuntimeError(f"Target aperture is already occupied: {line.strip()}.")
+    require(root_found, "The expected free root PCI memory window was not found.")
+
+
+def drm_cards(gpu):
+    return [card for card in DRM.glob("card[0-9]*")
+            if card.name[4:].isdigit() and (card / "device").resolve() == gpu.resolve()]
+
+
+def record_success(state, gpu):
+    cards = drm_cards(gpu)
+    require(len(cards) == 1, "Expected one DRM card for the bound Radeon.")
+    run("udevadm", "trigger", "--action=change", "--settle", cards[0].resolve())
+    props = run("udevadm", "info", "--query=property", "--path", cards[0].resolve())
+    require(any("mutter-device-preferred-primary" in line.split(":")
+                for line in props.splitlines() if line.startswith("CURRENT_TAGS=")),
+            "The Radeon DRM card did not receive the Mutter preference tag.")
+    state.pop("guard", None)
+    state["success_boot"] = boot_id()
+    state["radeon"] = gpu.name
+    save(state)
+    print(f"Radeon {gpu.name} is bound to amdgpu; Mutter preference is set.", flush=True)
+
+
+def repair(state):
+    if (FLAG not in cmdline() or os.uname().release != KERNEL or not state
+            or state["phase"] not in ("trial", "kept")):
+        return
+    check_host()
+    require(intel_ready(), "Intel i915 is unavailable; PCIe repair skipped.")
+    devices = radeon_devices()
+    for _ in range(8):
+        if devices:
+            break
+        time.sleep(1)
+        devices = radeon_devices()
+    if not devices:
+        print("Radeon absent. Continuing the Intel boot.", flush=True)
+        return
+    require(len(devices) == 1, "Ambiguous Radeon devices; PCIe repair skipped.")
+    gpu = devices[0]
+    check_gpu_path(gpu)
+    require(not state.get("guard"), "A prior PCIe repair did not finish. Boot the Intel recovery entry.")
+    bound = driver(gpu)
+    require(bound in (None, "amdgpu"), f"Radeon already belongs to {bound}.")
+    if not bound:
+        bars = resources(gpu)
+        if not bars_ready(bars):
+            require(not (Path("/sys/module") / "amdgpu").exists(),
+                    "AMDGPU loaded before repair. Leave this boot on Intel.")
+            check_repair_layout(bars)
+            check_storage()
+            check_repair_module()
+            state["guard"] = boot_id()
+            save(state)
+            print(f"Repairing the validated BAR0/BAR2 layout on {gpu.name}.", flush=True)
+            run("modprobe", "--first-time", MODULE, f"gpu_addr={gpu.name}", timeout=15)
+        run("modprobe", "amdgpu", "rebar=0", "runpm=0", timeout=30)
+        if driver(gpu) is None:
+            Path("/sys/bus/pci/drivers_probe").write_text(gpu.name + "\n")
+    require(driver(gpu) == "amdgpu" and intel_ready(), "Dual-GPU bind did not complete.")
+    record_success(state, gpu)
+
+
+def status(state):
+    if state and permanent_selection(state) in regular_content(CUSTOM):
+        mode = "permanent" if env().get("saved_entry") == state["base"] else "permanent preference inactive"
+    else:
+        mode = {"staging": "setup interrupted", "trial": "test setup", "kept": "startup menu only"}[
+            state["phase"]
+        ] if state else "not set up"
+    print(f"Installation: {mode}")
+    running = cmdline()
+    profile = "eGPU entry" if FLAG in running else "normal entry"
+    if RECOVERY_FLAG in running:
+        profile = "Intel-only recovery"
+    print(f"Boot: {os.uname().release} / {profile}")
+    print(f"Intel: {driver(INTEL) or 'unbound'}")
+    for card in radeon_devices():
+        print(f"Radeon {card.name}: {driver(card) or 'unbound'}")
+    if state and state.get("guard"):
+        print("A previous PCIe repair was interrupted. Boot the normal Fedora entry and roll back.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    choices = parser.add_mutually_exclusive_group()
+    choices.add_argument("--status", action="store_true")
+    choices.add_argument("--rollback", action="store_true")
+    choices.add_argument("--refresh-menu", action="store_true")
+    choices.add_argument("--restore-flat-menu", action="store_true")
+    choices.add_argument("--retry", action="store_true", help="schedule one eGPU test boot from normal Fedora")
+    choices.add_argument("--boot-repair", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    require(os.geteuid() == 0, "Run with sudo.")
+    with LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_state()
+        if args.status:
+            status(state)
+        elif args.boot_repair:
+            repair(state)
+        elif args.rollback:
+            require(state, "No eGPU installation is staged.")
+            with boot_selection():
+                rollback(state)
+        elif args.refresh_menu or args.restore_flat_menu:
+            with boot_selection():
+                refresh_menu(state, grouped=args.refresh_menu)
+        elif args.retry:
+            require(state and state["phase"] in ("trial", "kept") and not state.get("guard"),
+                    "No eligible eGPU trial. Roll back any failed staging first.")
+            require({FLAG, RECOVERY_FLAG}.isdisjoint(cmdline()),
+                    "Return to normal Fedora before scheduling another test boot.")
+            with boot_selection():
+                setup_checks()
+                schedule_trial(state)
+            print("The one-time eGPU boot is ready. Shut down fully before changing attached devices.")
+        elif not state:
+            with boot_selection():
+                prepare()
+        elif permanent_selection(state) in regular_content(CUSTOM):
+            status(state)
+        elif (state["phase"] in ("trial", "kept") and not state.get("guard")
+              and FLAG in cmdline() and state.get("success_boot") == boot_id()):
+            check_artifacts(state)
+            print("1. Make eGPU the default and keep normal Fedora in the startup menu.")
+            print("2. Keep eGPU in the startup menu and leave normal Fedora as the default.")
+            print("3. Remove the eGPU setup.")
+            choice = input("Choose 1, 2 or 3, or press Enter to decide later: ").strip()
+            if choice == "1":
+                with boot_selection():
+                    make_permanent(state)
+            elif choice == "2":
+                state["phase"] = "kept"
+                save(state)
+                print("The eGPU entry is available in the startup menu. Normal Fedora remains the default.")
+            elif choice == "3":
+                with boot_selection():
+                    rollback(state)
+        elif state["phase"] in ("staging", "trial") and state.get("success_boot") != boot_id():
+            status(state)
+            choice = input("Type ROLLBACK to remove the staged entry, or press Enter to leave it staged: ")
+            if choice.strip().upper() == "ROLLBACK":
+                with boot_selection():
+                    rollback(state)
+        else:
+            status(state)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, EOFError, KeyboardInterrupt) as exc:
+        print(f"mbp132-egpu: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
