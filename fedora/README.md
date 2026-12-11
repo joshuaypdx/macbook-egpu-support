@@ -13,7 +13,7 @@ Private test build revision `0.6.alpha6.3` for the MacBookPro13,2, Radeon RX 680
    ```
 
    For an existing Alpha 6.2 setup, skip the fresh installation steps and use the menu update below. For setups older than Alpha 6.2, run `sudo mbp132-egpu --rollback` once from the normal Fedora or T1 entry before continuing. Then run `sudo mbp132-egpu` to schedule the trial. If the installer reports that T1 Support is changing boot settings, let it finish and rerun the command.
-3. When the trial is ready, shut down fully. Keep the boot SSD connected directly to the Mac. Connect and power the enclosure on the Thunderbolt port used for the successful Alpha 5 boot. Plug the monitor directly into the Radeon, then power on the Mac. Fedora selects the trial for this boot.
+3. When the trial is ready, shut down fully. Keep the boot drive outside the Thunderbolt PCIe path being repaired. Connect and power the enclosure on the Thunderbolt port used for the successful Alpha 5 boot. Plug the monitor directly into the Radeon, then power on the Mac. Fedora selects the trial for this boot.
 4. Verify that GNOME is on Wayland, the external display offers **3840 × 2160**, and Vulkan identifies the Radeon with RADV. Match the card in any Mutter selection message to its PCI device. A preferred-primary tag confirms the rule ran. Use Mutter's log or an application renderer check to confirm the Radeon was actually selected.
 
    ```bash
