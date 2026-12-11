@@ -2,6 +2,8 @@
 
 Use the [Ubuntu pre-release](https://github.com/joshuaypdx/macbook-egpu-support/releases/tag/v0.9.3-rc.1) on the exact hardware in the [project README](../README.md). Use kernel `7.0.0-43-generic`, x86-64 UEFI, a mounted FAT EFI partition and an ext2, ext3 or ext4 filesystem containing GRUB's environment. Start from a working Intel graphics boot. An older eGPU Lab installation must be removed using its own rollback procedures before starting.
 
+Use the same boot and recovery checks on internal SSDs, external SSDs and USB flash drives. Keep the boot drive and any active storage outside the Thunderbolt PCIe path being repaired.
+
 ## Prepare a one-time boot
 
 1. Verify the original ZIP using the release checksum and extract it. Install the matching prerequisites with `sudo apt install build-essential pciutils linux-headers-$(uname -r)` while running the exact supported kernel.

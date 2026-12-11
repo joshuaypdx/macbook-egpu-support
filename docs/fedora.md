@@ -2,10 +2,12 @@
 
 Use the [Alpha 6.3 pre-release](https://github.com/joshuaypdx/macbook-egpu-support/releases/tag/v0.1.0-alpha6.3) on the exact hardware in the [project README](../README.md). Use kernel `7.3.8-300.fc45.x86_64`, EFI/GRUB with BLS, ext4 mounted at `/boot` and a mounted FAT EFI system partition. The module is unsigned. Setup requires Secure Boot to be unavailable or already disabled. Finish any pending offline update first.
 
+Use the same boot and recovery checks on internal SSDs, external SSDs and USB flash drives. Keep the boot drive and any active storage outside the Thunderbolt PCIe path being repaired.
+
 ## Install and try one boot
 
 1. Start the working stock Fedora or permanent T1 entry with the enclosure disconnected. Verify the RPM against the release SHA256 file, then install it with `sudo dnf install ./mbp132-egpu-0.1.0-0.6.alpha6.3.fc45.x86_64.rpm`.
-2. Run `sudo mbp132-egpu` to schedule one test boot. Shut down fully, connect the enclosure and power it on. Connect the external monitor to the Radeon. Keep the boot drive attached directly to the Mac.
+2. Run `sudo mbp132-egpu` to schedule one test boot. Shut down fully, connect the enclosure and power it on. Connect the external monitor to the Radeon.
 3. Verify that the Intel display and Radeon output work. Use `sudo mbp132-egpu --status` and `vulkaninfo --summary` to check the boot profile and GPU. GNOME Wayland can use the Radeon as the preferred compositor GPU when the test profile is active.
 4. Run `sudo mbp132-egpu` again from the successful test. Choose **1** to keep eGPU startup as the default or **2** to keep it as a manual menu option.
 
