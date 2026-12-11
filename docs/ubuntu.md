@@ -17,4 +17,4 @@ RC1 builds the existing module against the installed headers. The optional compo
 
 After a failed trial, shut down completely, disconnect the enclosure and boot the normal **Ubuntu** entry. The fallback skips the eGPU startup workflow. From stock Ubuntu, use `sudo python3 mbp132-egpu-v0.9.3-fresh-rc1.py --uninstall` to remove the setup. Keep the working kernel and use stock Ubuntu for later kernel security updates.
 
-The [original RC1 notes](../ubuntu/README.md) capture the state at packaging time. The [T1 project’s record](https://github.com/joshuaypdx/macbook-t1-support/blob/v0.9.0-rc.4/docs/EGPU.md) describes the subsequent physical cold-boot result. The original archive passed its bundled SHA256 and five offline smoke tests before publication.
+The [tagged RC1 notes](https://github.com/joshuaypdx/macbook-egpu-support/blob/v0.9.3-rc.1/ubuntu/README.md) record the state at packaging time. The [T1 project’s record](https://github.com/joshuaypdx/macbook-t1-support/blob/v0.9.0-rc.4/docs/EGPU.md) describes the subsequent physical cold-boot result. The original archive passed its bundled SHA256 and five offline smoke tests before publication.
