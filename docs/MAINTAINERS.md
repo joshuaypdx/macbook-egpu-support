@@ -36,3 +36,5 @@ Find RELEASE-PROVENANCE.md in the assets of each public pre-release.
 
 - [v0.9.3-rc.1](https://github.com/joshuaypdx/macbook-egpu-support/releases/tag/v0.9.3-rc.1)
 - [v0.1.0-alpha6.3](https://github.com/joshuaypdx/macbook-egpu-support/releases/tag/v0.1.0-alpha6.3)
+
+[Contributing](../CONTRIBUTING.md) · [Security](../SECURITY.md) · [Development roadmap](../ROADMAP.md)
