@@ -30,7 +30,7 @@ and Wi-Fi. eGPU Lab does not modify or install any of those drivers.
 
 Install a normal Ubuntu desktop system, set up MacBook support, and reboot
 without the enclosure connected. Make sure you're booted into the installed
-system and that `/boot/efi` points to the intended SSD's EFI partition.
+system and that `/boot/efi` points to the intended installation's EFI partition.
 Keep the proven thumb-drive system for recovery, but disconnect it during
 installation and subsequent tests if it could confuse EFI disk selection.
 
@@ -145,7 +145,7 @@ replacement. Future DKMS/compatibility checking is a high-priority project.
   shell hook output and systemd service syntax; exact embedded C source SHA.
 - **Not yet tested on actual hardware:** this fresh installer's full sequence,
   including download, compile, one-time boot, promotion, fallback, and cleanup.
-  Treat it as a candidate until the Samsung T9 test passes.
+  Review the [current guide](../docs/ubuntu.md) for later physical results.
 
 ## Planned features, not included in this RC
 
