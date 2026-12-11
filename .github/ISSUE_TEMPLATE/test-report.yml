@@ -1,0 +1,93 @@
+name: eGPU hardware test or bug report
+description: Document a successful, partial or failed cold-boot trial.
+title: '[Test] '
+body:
+- type: markdown
+  attributes:
+    value: Use a backed-up system and the documented cold-boot trial. Shut down before connecting or disconnecting
+      the enclosure. Redact serial numbers, disk UUIDs, MAC addresses and private information. For vulnerabilities,
+      use the private security route.
+- type: input
+  id: model
+  attributes:
+    label: Exact Mac model
+    placeholder: MacBookPro13,2
+  validations:
+    required: true
+- type: input
+  id: distribution
+  attributes:
+    label: Linux distribution and version
+    placeholder: Fedora Workstation 45 or Ubuntu 26.04.1
+  validations:
+    required: true
+- type: input
+  id: kernel
+  attributes:
+    label: Running kernel (uname -r)
+    placeholder: 7.3.8-300.fc45.x86_64
+  validations:
+    required: true
+- type: input
+  id: release
+  attributes:
+    label: eGPU package / release version
+    placeholder: Alpha 6.3 or 0.9.3 RC1
+  validations:
+    required: true
+- type: input
+  id: enclosure
+  attributes:
+    label: Thunderbolt enclosure model
+    placeholder: Razer Core X Chroma
+  validations:
+    required: true
+- type: input
+  id: gpu
+  attributes:
+    label: Graphics card and PCI vendor/device IDs if known
+    placeholder: Radeon RX 6800 XT; 1002:73bf
+  validations:
+    required: true
+- type: dropdown
+  id: boot-mode
+  attributes:
+    label: Startup configuration
+    options:
+    - Stock Linux
+    - eGPU only
+    - T1 and eGPU
+    - Intel-only recovery
+    - Other or unsure
+  validations:
+    required: true
+- type: dropdown
+  id: outcome
+  attributes:
+    label: Cold-boot result
+    options:
+    - Passed
+    - Partial
+    - Failed
+    - Unable to attempt
+  validations:
+    required: true
+- type: dropdown
+  id: rollback
+  attributes:
+    label: Recovery / rollback outcome
+    options:
+    - Returned to stock successfully
+    - Intel-only recovery succeeded
+    - Rollback failed
+    - Not attempted / not needed
+  validations:
+    required: true
+- type: textarea
+  id: results
+  attributes:
+    label: Steps and observations
+    description: Describe internal/external screen, GPU binding, acceleration, and any error. Include
+      only short redacted log excerpts.
+  validations:
+    required: true
