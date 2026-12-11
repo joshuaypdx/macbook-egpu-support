@@ -1,0 +1,61 @@
+name: Distribution CI
+
+on:
+  push:
+    branches: [main, ubuntu, fedora]
+  pull_request:
+    branches: [main, ubuntu, fedora]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    name: Ubuntu CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Run Ubuntu eGPU tests
+        shell: bash
+        run: |
+          python3 -W error -m unittest discover -s ubuntu
+
+  fedora:
+    name: Fedora CI
+    runs-on: ubuntu-24.04
+    container: quay.io/fedora/fedora:45
+    timeout-minutes: 15
+    steps:
+      - name: Install Fedora test dependencies
+        shell: bash
+        run: |
+          dnf -y install git python3 gcc glibc-devel grub2-tools systemd-udev
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Verify the EFI fixture, GRUB configuration and udev rule
+        shell: bash
+        run: |
+          cd fedora
+          python3 efi/quiet.py efi/apple_set_os.efi efi/apple_set_os_quiet.efi
+          python3 -W error -m unittest discover -s tests
+          cc -Wall -Wextra -Werror -o "$RUNNER_TEMP/test-bridge-slots" tests/test_bridge_slots.c
+          "$RUNNER_TEMP/test-bridge-slots"
+          udevadm verify 61-mbp132-egpu-mutter.rules
+
+  markdown:
+    name: Markdown links
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Validate repository-relative links and Markdown anchors
+        shell: bash
+        run: |
+          python3 .github/scripts/validate-links.py
